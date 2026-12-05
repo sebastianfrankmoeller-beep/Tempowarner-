@@ -41,10 +41,11 @@ Die App lädt per Internet die Straßen rund um deine Position aus **OpenStreetM
 und sucht an jedem GPS-Punkt die Straße, die zu Position und Fahrtrichtung passt. Deren Eintrag
 `maxspeed` ist das erkannte Limit. Es steht in der Benachrichtigung („Limit 50 (erkannt)“).
 
-- Es wird nur etwa alle 700 m Fahrstrecke neu geladen (Zwischenspeicher, wenig Datenvolumen).
+- Geladen wird in Kacheln von ca. 2,2 km, die 14 Tage auf dem Handy gespeichert bleiben.
+- Antwortet ein Kartenserver nicht, wird der nächste gefragt (private.coffee, dresel.systems, overpass-api.de).
 - Ein neues Limit gilt erst, wenn es 3 Sekunden in Folge erkannt wurde (kein Flackern an Kreuzungen).
 - Steht für eine Straße kein Limit in den Daten oder ist kein Netz da, gilt dein **manuelles Limit**
-  als Rückfall (Benachrichtigung: „Straße unbekannt“).
+  als Rückfall. Die Benachrichtigung nennt dann den Grund (z. B. „Kein Internet“ oder „Kein Limit in den Kartendaten“).
 - Steht für eine Straße ausdrücklich „kein Limit“ (z. B. Autobahn ohne Beschränkung), gibt es keine Warnung.
 - Nicht erfasst werden Baustellen, Wechselverkehrszeichen und zeitabhängige Limits.
 - Die Automatik lässt sich in der App ausschalten, dann gilt immer das manuelle Limit.

@@ -25,6 +25,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
+import java.io.File
 
 /**
  * Dauerhafter Vordergrunddienst:
@@ -70,7 +71,7 @@ class SpeedService : Service(), LocationListener {
     private lateinit var lm: LocationManager
     private val handler = Handler(Looper.getMainLooper())
 
-    private val limits = LimitProvider()
+    private val limits by lazy { LimitProvider(File(filesDir, "strassen")) }
     private var detectedLimit: Int? = null   // null = unbekannt, NO_LIMIT = kein Limit
 
     private var started = false
@@ -215,7 +216,11 @@ class SpeedService : Service(), LocationListener {
         lastFixMs = SystemClock.elapsedRealtime()
 
         if (Prefs.auto(this)) {
-            limits.fetchIfNeeded(location.latitude, location.longitude)
+            limits.fetchIfNeeded(
+                location.latitude,
+                location.longitude,
+                if (location.hasBearing() && speedKmh >= 8f) location.bearing else null
+            )
             detectedLimit = limits.limitFor(
                 location.latitude,
                 location.longitude,
@@ -272,7 +277,7 @@ class SpeedService : Service(), LocationListener {
         val limitText = when {
             noLimit -> "kein Limit"
             detected != null -> "Limit $limit (erkannt)"
-            auto -> "Limit $limit (Straße unbekannt)"
+            auto -> "Limit $limit manuell · ${limits.reason}"
             else -> "Limit $limit"
         }
         val text = when {

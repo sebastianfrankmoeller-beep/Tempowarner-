@@ -2,24 +2,29 @@ package de.basti.speedwarner
 
 import android.os.SystemClock
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Ermittelt das Tempolimit der aktuellen Straße aus OpenStreetMap-Daten (Tag "maxspeed").
  *
  * Ablauf:
- *  1. Über die Overpass-API werden alle befahrbaren Straßen im Umkreis von ca. 1,3 km geladen
- *     und im Speicher gehalten (nur ein Abruf pro ca. 700 m Fahrstrecke bzw. alle 30 Minuten).
+ *  1. Über die Overpass-API werden die befahrbaren Straßen in Kacheln von ca. 2,2 km geladen
+ *     und 14 Tage auf dem Handy gespeichert. Antwortet ein Server nicht, kommt der nächste dran.
  *  2. Bei jedem GPS-Fix wird die nächstgelegene Straße gesucht, deren Richtung zur Fahrtrichtung passt.
  *  3. Ein neuer Wert wird erst übernommen, wenn er in 3 Fixes in Folge erkannt wurde (Entprellung).
  *
@@ -30,18 +35,29 @@ import kotlin.math.roundToInt
  *
  * Kartendaten: © OpenStreetMap-Mitwirkende (ODbL).
  */
-class LimitProvider {
+class LimitProvider(private val cacheDir: File) {
 
     companion object {
         const val NO_LIMIT = -1
 
-        private const val ENDPOINT = "https://overpass-api.de/api/interpreter"
-        private const val USER_AGENT = "Tempowarner/1.0 (privater Android-Tempowarner)"
+        // Reihenfolge = Rangfolge. Der Hauptserver steht hinten, weil er App-Abfragen stark begrenzt.
+        private val ENDPOINTS = listOf(
+            "https://overpass.private.coffee/api/interpreter",
+            "https://ovp.dresel.systems/api/interpreter",
+            "https://overpass-api.de/api/interpreter"
+        )
+        private const val USER_AGENT =
+            "Tempowarner/1.1 (+https://github.com/sebastianfrankmoeller-beep/Tempowarner-)"
 
-        private const val BOX_DEG = 0.012               // ca. 1,3 km um die Abrufposition
-        private const val REFETCH_DISTANCE_M = 700.0
-        private const val MAX_AGE_MS = 30 * 60 * 1000L
+        private const val TILE_LAT = 0.02               // ca. 2,2 km
+        private const val TILE_LON = 0.035              // ca. 2,3 km in Norddeutschland
+        private const val TILE_MARGIN = 0.003           // Überlappung, damit am Rand nichts fehlt
+        private const val LOOKAHEAD_M = 800.0
+        private const val MEMORY_TILES = 6
+        private const val CACHE_FRESH_MS = 14 * 24 * 3600 * 1000L
+        private const val CACHE_DELETE_MS = 60 * 24 * 3600 * 1000L
         private const val BACKOFF_MS = 30_000L
+        private const val BLOCKED_MS = 10 * 60 * 1000L  // Pause für einen Server nach 406/429
 
         private const val MAX_MATCH_DISTANCE_M = 30.0
         private const val MIN_HEADING_SPEED_KMH = 8f
@@ -60,12 +76,17 @@ class LimitProvider {
         val lon: DoubleArray
     )
 
-    @Volatile private var ways: List<Way> = emptyList()
-    @Volatile private var hasData = false
-    @Volatile private var centerLat = 0.0
-    @Volatile private var centerLon = 0.0
-    @Volatile private var fetchedAt = 0L
+    private data class Tile(val y: Int, val x: Int)
+
+    /** Geladene Kacheln; wird bei jeder Änderung komplett ersetzt. */
+    @Volatile private var tiles: Map<Tile, List<Way>> = emptyMap()
     @Volatile private var backoffUntil = 0L
+    @Volatile private var loadError: String? = null
+    private val blockedUntil = LongArray(ENDPOINTS.size)   // nur im Lade-Thread benutzt
+
+    /** Grund, warum gerade kein Limit vorliegt (für die Benachrichtigung). */
+    @Volatile var reason: String = "Lade Straßendaten …"
+        private set
 
     private val fetching = AtomicBoolean(false)
     private val executor = Executors.newSingleThreadExecutor()
@@ -80,27 +101,35 @@ class LimitProvider {
 
     // ------------------------------------------------------------ Abruf
 
-    /** Lädt bei Bedarf (erste Position, > 700 m vom Abrufzentrum, Daten älter als 30 min) neue Straßendaten. */
-    fun fetchIfNeeded(lat: Double, lon: Double) {
-        val now = SystemClock.elapsedRealtime()
-        if (fetching.get() || now < backoffUntil) return
-        val stale = !hasData ||
-            now - fetchedAt > MAX_AGE_MS ||
-            distanceM(centerLat, centerLon, lat, lon) > REFETCH_DISTANCE_M
-        if (!stale) return
+    private fun tileOf(lat: Double, lon: Double) =
+        Tile(floor(lat / TILE_LAT).toInt(), floor(lon / TILE_LON).toInt())
+
+    /** Lädt die Kachel an der Position und, in Fahrtrichtung, die nächste im Voraus. */
+    fun fetchIfNeeded(lat: Double, lon: Double, bearing: Float?) {
+        if (fetching.get() || SystemClock.elapsedRealtime() < backoffUntil) return
+
+        val loaded = tiles
+        var wanted: Tile? = tileOf(lat, lon).takeIf { it !in loaded }
+        if (wanted == null && bearing != null) {
+            val rad = Math.toRadians(bearing.toDouble())
+            val aheadLat = lat + LOOKAHEAD_M * cos(rad) / 110_540.0
+            val aheadLon = lon + LOOKAHEAD_M * sin(rad) / (111_320.0 * cos(Math.toRadians(lat)))
+            wanted = tileOf(aheadLat, aheadLon).takeIf { it !in loaded }
+        }
+        val tile = wanted ?: return
         if (!fetching.compareAndSet(false, true)) return
 
         try {
             executor.execute {
                 try {
-                    val parsed = download(lat, lon)
-                    ways = parsed
-                    centerLat = lat
-                    centerLon = lon
-                    fetchedAt = SystemClock.elapsedRealtime()
-                    hasData = true
-                } catch (_: Exception) {
-                    // kein Netz, Server überlastet o. Ä.: 30 s Pause, dann erneut versuchen
+                    val parsed = load(tile)
+                    val next = LinkedHashMap(tiles)
+                    next[tile] = parsed
+                    while (next.size > MEMORY_TILES) next.remove(next.keys.first())
+                    tiles = next
+                    loadError = null
+                } catch (e: Exception) {
+                    loadError = e.message ?: "Kartenserver nicht erreichbar"
                     backoffUntil = SystemClock.elapsedRealtime() + BACKOFF_MS
                 } finally {
                     fetching.set(false)
@@ -111,32 +140,86 @@ class LimitProvider {
         }
     }
 
-    private fun download(lat: Double, lon: Double): List<Way> {
-        val dLat = BOX_DEG
-        val dLon = BOX_DEG / cos(Math.toRadians(lat))
+    /** Erst der Speicher auf dem Handy, dann die Server; zur Not auch veraltete Daten. */
+    private fun load(tile: Tile): List<Way> {
+        val file = File(cacheDir, "${tile.y}_${tile.x}.json")
+        val cached = if (file.isFile) {
+            try {
+                parse(file.readText())
+            } catch (_: Exception) {
+                file.delete()
+                null
+            }
+        } else {
+            null
+        }
+        if (cached != null && System.currentTimeMillis() - file.lastModified() < CACHE_FRESH_MS) return cached
+
+        return try {
+            val (body, parsed) = download(tile)
+            store(file, body)
+            parsed
+        } catch (e: Exception) {
+            cached ?: throw e
+        }
+    }
+
+    private fun store(file: File, body: String) {
+        try {
+            cacheDir.mkdirs()
+            val limit = System.currentTimeMillis() - CACHE_DELETE_MS
+            cacheDir.listFiles()?.forEach { if (it.lastModified() < limit) it.delete() }
+            file.writeText(body)
+        } catch (_: Exception) {
+            // Speichern ist nur eine Zugabe
+        }
+    }
+
+    private fun download(tile: Tile): Pair<String, List<Way>> {
+        val south = tile.y * TILE_LAT - TILE_MARGIN
+        val north = (tile.y + 1) * TILE_LAT + TILE_MARGIN
+        val west = tile.x * TILE_LON - TILE_MARGIN
+        val east = (tile.x + 1) * TILE_LON + TILE_MARGIN
         val query = "[out:json][timeout:20];" +
             "way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|" +
             "living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)\$\"]" +
-            "(${lat - dLat},${lon - dLon},${lat + dLat},${lon + dLon});" +
+            "($south,$west,$north,$east);" +
             "out tags geom qt;"
 
-        val conn = URL(ENDPOINT).openConnection() as HttpURLConnection
-        try {
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 30_000
-            conn.setRequestProperty("User-Agent", USER_AGENT)
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            conn.outputStream.use {
-                it.write(("data=" + URLEncoder.encode(query, "UTF-8")).toByteArray())
+        var error = "Kartenserver pausiert"
+        for ((i, endpoint) in ENDPOINTS.withIndex()) {
+            if (SystemClock.elapsedRealtime() < blockedUntil[i]) continue
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(endpoint).openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 8_000
+                conn.readTimeout = 20_000
+                conn.setRequestProperty("User-Agent", USER_AGENT)
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                conn.outputStream.use {
+                    it.write(("data=" + URLEncoder.encode(query, "UTF-8")).toByteArray())
+                }
+                val code = conn.responseCode
+                if (code != 200) {
+                    if (code == 406 || code == 429) blockedUntil[i] = SystemClock.elapsedRealtime() + BLOCKED_MS
+                    error = "Kartenserver-Fehler $code"
+                    continue
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                return body to parse(body)
+            } catch (_: UnknownHostException) {
+                error = "Kein Internet"
+            } catch (_: SocketTimeoutException) {
+                error = "Kartenserver antwortet nicht"
+            } catch (_: Exception) {
+                error = "Kartenserver nicht erreichbar"
+            } finally {
+                conn?.disconnect()
             }
-            if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            return parse(body)
-        } finally {
-            conn.disconnect()
         }
+        throw IllegalStateException(error)
     }
 
     private fun parse(body: String): List<Way> {
@@ -161,7 +244,7 @@ class LimitProvider {
             }
             out.add(
                 Way(
-                    parseSpeed(tags.optString("maxspeed", "")),
+                    parseSpeed(tags.optString("maxspeed", "")) ?: impliedSpeed(tags),
                     parseSpeed(tags.optString("maxspeed:forward", "")),
                     parseSpeed(tags.optString("maxspeed:backward", "")),
                     lat,
@@ -187,6 +270,19 @@ class LimitProvider {
             RE_NUMBER.matchEntire(v) != null -> v.toInt()
             else -> null // z. B. "signals" oder zeitabhängige Angaben
         }
+    }
+
+    /** Limit aus Zonen-Angaben, wenn "maxspeed" selbst fehlt (z. B. Tempo-30-Zone). */
+    private fun impliedSpeed(tags: JSONObject): Int? {
+        for (key in listOf("zone:maxspeed", "maxspeed:type", "source:maxspeed", "zone:traffic")) {
+            val v = tags.optString(key, "").trim().lowercase()
+            if (!v.startsWith("de:")) continue
+            val zone = v.removePrefix("de:").removePrefix("zone:").removePrefix("zone")
+            val number = zone.toIntOrNull()
+            if (number != null && number in 5..130) return number
+            if (key != "zone:traffic") parseSpeed(v)?.let { return it }
+        }
+        return if (tags.optString("highway", "") == "living_street") 7 else null
     }
 
     // ------------------------------------------------------ Zuordnung
@@ -216,7 +312,11 @@ class LimitProvider {
     }
 
     private fun match(lat0: Double, lon0: Double, heading: Double?): Int? {
-        val list = ways
+        val loaded = tiles
+        if (tileOf(lat0, lon0) !in loaded) {
+            reason = loadError ?: "Lade Straßendaten …"
+        }
+        val list = loaded.values.flatten()
         if (list.isEmpty()) return null
 
         val mx = 111_320.0 * cos(Math.toRadians(lat0))
@@ -260,23 +360,23 @@ class LimitProvider {
             }
         }
 
-        val way = best ?: return null
+        val way = best
+        if (way == null) {
+            if (tileOf(lat0, lon0) in loaded) reason = "Keine Straße gefunden"
+            return null
+        }
         val directional = if (heading != null) {
             if (bestForward) way.forward else way.backward
         } else {
             null
         }
-        return directional ?: way.maxspeed
+        val result = directional ?: way.maxspeed
+        if (result == null) reason = "Kein Limit in den Kartendaten"
+        return result
     }
 
     private fun angleDiff(a: Double, b: Double): Double {
         val d = abs(a - b) % 360.0
         return if (d > 180.0) 360.0 - d else d
-    }
-
-    private fun distanceM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-        val x = (lon2 - lon1) * 111_320.0 * cos(Math.toRadians((lat1 + lat2) / 2))
-        val y = (lat2 - lat1) * 110_540.0
-        return hypot(x, y)
     }
 }
